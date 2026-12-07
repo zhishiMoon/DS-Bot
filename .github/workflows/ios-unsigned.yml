@@ -1,0 +1,131 @@
+name: iOS unsigned IPA
+
+# Builds the DS Bot mobile app as an UNSIGNED arm64 device IPA on a macOS runner, for
+# re-signing with an enterprise certificate on a Windows machine. The repository's own
+# `mobile-ios` job only proves a simulator build: it uses -sdk iphonesimulator and never
+# produces an .ipa.
+#
+# Run it from the Actions tab: Run workflow -> ref (default v0.4.7) -> Download artifact.
+# Nothing here needs an Apple account or a certificate.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref, tag or commit to build'
+        required: true
+        default: 'v0.4.7'
+      bundle_id:
+        description: 'Override ios.bundleIdentifier (leave empty to keep the app.json value)'
+        required: false
+        default: ''
+      build_number:
+        description: 'Override CFBundleVersion (leave empty to follow ds-bot/package.json)'
+        required: false
+        default: ''
+      xcode_min_major:
+        description: 'Fail if the runner Xcode major version is below this'
+        required: false
+        default: '26'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-unsigned-${{ github.event.inputs.ref || 'default' }}
+  cancel-in-progress: false
+
+jobs:
+  unsigned-ipa:
+    name: Unsigned arm64 IPA
+    # Pinned on purpose: macos-latest is a rolling label and the Xcode it carries changes
+    # under you. Expo SDK 58 / RN 0.88 are verified on Xcode 26.x here; macos-15 carries
+    # Xcode 16.x. The check in scripts/ios-unsigned.sh turns a too-old Xcode into a clear
+    # failure instead of an obscure compiler error.
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      # CocoaPods normalizes paths as UTF-8; a C locale fails `pod install`.
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+    defaults:
+      run:
+        shell: bash
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            mobile/package-lock.json
+            link/package-lock.json
+
+      - name: Show the toolchain
+        run: |
+          set -eu
+          uname -a
+          node --version
+          npm --version
+          xcodebuild -version
+          xcode-select -p
+          pod --version
+
+      # The app imports the shared code in ../link, which has its own packages.
+      - name: Install the phone link's packages
+        run: npm ci --no-fund --no-audit --prefix ../link
+
+      - name: Install the mobile packages
+        run: npm ci --no-fund --no-audit
+
+      - name: Cache CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: cocoapods-${{ runner.os }}-${{ hashFiles('mobile/package-lock.json', 'mobile/app.json', 'mobile/app.config.js') }}
+          restore-keys: |
+            cocoapods-${{ runner.os }}-
+
+      - name: Build the unsigned IPA
+        env:
+          DS_BOT_IOS_BUNDLE_ID: ${{ github.event.inputs.bundle_id }}
+          DS_BOT_IOS_BUILD_NUMBER: ${{ github.event.inputs.build_number }}
+          DS_BOT_IOS_XCODE_MIN_MAJOR: ${{ github.event.inputs.xcode_min_major }}
+        run: bash scripts/ios-unsigned.sh
+
+      - name: Show the manifest in the run summary
+        run: |
+          set -eu
+          {
+            echo '### DS Bot unsigned IPA'
+            echo '```'
+            cat ios/build/unsigned/manifest.txt
+            echo '```'
+            echo 'Re-sign with the enterprise certificate, then install.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: DSBot-unsigned-ipa
+          path: |
+            mobile/ios/build/unsigned/DSBot-unsigned.ipa
+            mobile/ios/build/unsigned/DSBot-dSYMs.zip
+            mobile/ios/build/unsigned/manifest.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Keep the archive and build log when something fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DSBot-ios-failure-log
+          path: |
+            mobile/ios/build/DSBot.xcarchive/Info.plist
+            mobile/ios/*/Info.plist
+          if-no-files-found: ignore
+          retention-days: 7
