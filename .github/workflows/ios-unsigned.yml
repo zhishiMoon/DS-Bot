@@ -29,7 +29,7 @@ on:
         default: '26'
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ios-unsigned-${{ github.event.inputs.ref || 'default' }}
@@ -129,3 +129,21 @@ jobs:
             mobile/ios/*/Info.plist
           if-no-files-found: ignore
           retention-days: 7
+      - name: Publish IPA to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.event.inputs.ref }}
+        run: |
+          set -euo pipefail
+          ipa="ios/build/unsigned/DSBot-unsigned.ipa"
+          test -f "$ipa"
+          notes="Unsigned iOS IPA (arm64) built from $REF by workflow run $GITHUB_RUN_NUMBER. Download DSBot-unsigned.ipa, re-sign with an enterprise certificate (e.g. 全能签), then install."
+          if gh release view "$REF" >/dev/null 2>&1; then
+            tag="$REF"
+            gh release upload "$tag" "$ipa" --clobber
+          else
+            tag="ios-unsigned-$GITHUB_RUN_NUMBER"
+            gh release create "$tag" "$ipa" --target "$(git rev-parse HEAD)" --title "iOS unsigned IPA ($REF)" --notes "$notes"
+          fi
+          echo "### Release" >> "$GITHUB_STEP_SUMMARY"
+          echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"
